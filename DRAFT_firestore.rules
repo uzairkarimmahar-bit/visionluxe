@@ -1,0 +1,140 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 0. Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Helpers ---
+    function isSignedIn() { return request.auth != null; }
+    function isVerified() { return isSignedIn() && request.auth.token.email_verified == true; }
+    function userId() { return request.auth.uid; }
+    function incoming() { return request.resource.data; }
+    function existing() { return resource.data; }
+    function isValidId(id) { return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$'); }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        exists(/databases/$(database)/documents/admins/$(userId())) ||
+        // Bootstrap admin from user email
+        request.auth.token.email == 'uzairkarimmahar@gmail.com'
+      );
+    }
+
+    // --- Validation Helpers ---
+
+    function isValidUser(data) {
+      return data.keys().hasAll(['uid', 'email', 'role']) &&
+             data.keys().size() >= 3 &&
+             data.uid == userId() &&
+             data.email is string &&
+             data.role in ['user', 'admin'] &&
+             (!('displayName' in data) || data.displayName is string) &&
+             (!('photoURL' in data) || data.photoURL is string);
+    }
+
+    function isValidProduct(data) {
+      return data.keys().hasAll(['name', 'brand', 'price', 'mainImage', 'category']) &&
+             data.name is string && data.name.size() <= 200 &&
+             data.brand is string && data.brand.size() <= 100 &&
+             data.price is number && data.price >= 0 &&
+             data.mainImage is string &&
+             data.category is string &&
+             (!('inventory' in data) || data.inventory is int);
+    }
+
+    function isValidOrder(data) {
+      return data.keys().hasAll(['userId', 'items', 'totalAmount', 'status']) &&
+             data.userId == userId() &&
+             data.items is list && data.items.size() > 0 &&
+             data.totalAmount is number && data.totalAmount >= 0 &&
+             data.status in ['pending', 'processing', 'shipped', 'delivered', 'cancelled'];
+    }
+
+    function isValidReview(data) {
+      return data.keys().hasAll(['userId', 'productId', 'rating', 'comment']) &&
+             data.userId == userId() &&
+             data.productId is string &&
+             data.rating is int && data.rating >= 1 && data.rating <= 5 &&
+             data.comment is string && data.comment.size() <= 1000;
+    }
+
+    function isValidChatMessage(data) {
+      return data.keys().hasAll(['senderId', 'text', 'timestamp']) &&
+             data.senderId == userId() &&
+             data.text is string && data.text.size() <= 2000;
+    }
+
+    // --- Collection Rules ---
+
+    // USERS
+    match /users/{uid} {
+      allow get: if isSignedIn() && (userId() == uid || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isVerified() && isValidUser(incoming()) && incoming().role == 'user';
+      allow update: if isVerified() && userId() == uid &&
+                    incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL']) &&
+                    isValidUser(incoming());
+      allow delete: if isAdmin();
+    }
+
+    // ADMINS (Privileged list of UIDs)
+    match /admins/{uid} {
+      allow read: if isSignedIn();
+      allow write: if false; // Only manageable via terminal/console for security
+    }
+
+    // PRODUCTS
+    match /products/{productId} {
+      allow read: if true;
+      allow create, delete: if isAdmin();
+      allow update: if (isAdmin() && isValidProduct(incoming())) ||
+                    (isSignedIn() && incoming().diff(existing()).affectedKeys().hasOnly(['inventory', 'reviewCount', 'rating']) && isValidProduct(incoming()));
+    }
+
+    // CARTS
+    match /carts/{uid}/items/{itemId} {
+      allow read, write: if isSignedIn() && userId() == uid;
+    }
+
+    // WISHLISTS
+    match /wishlists/{uid}/products/{productId} {
+      allow read, write: if isSignedIn() && userId() == uid;
+    }
+
+    // ORDERS
+    match /orders/{orderId} {
+      allow get: if isSignedIn() && (existing().userId == userId() || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == userId() || isAdmin());
+      allow create: if isVerified() && isValidOrder(incoming()) && incoming().status == 'pending';
+      allow update: if isSignedIn() && (
+        // Admin can update status
+        (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['status'])) ||
+        // User can cancel pending order
+        (userId() == existing().userId && existing().status == 'pending' && incoming().status == 'cancelled' && incoming().diff(existing()).affectedKeys().hasOnly(['status']))
+      );
+    }
+
+    // REVIEWS
+    match /reviews/{reviewId} {
+      allow read: if true;
+      allow create: if isVerified() && isValidReview(incoming());
+      allow update: if isVerified() && userId() == existing().userId &&
+                    incoming().diff(existing()).affectedKeys().hasOnly(['rating', 'comment']) &&
+                    isValidReview(incoming());
+      allow delete: if isSignedIn() && (userId() == existing().userId || isAdmin());
+    }
+
+    // CHATS
+    match /chats/{chatId} {
+      allow read: if isSignedIn() && (chatId.matches('.*' + userId() + '.*') || isAdmin());
+      allow create: if isVerified();
+
+      match /messages/{messageId} {
+        allow read: if isSignedIn() && (get(/databases/$(database)/documents/chats/$(chatId)).id.matches('.*' + userId() + '.*') || isAdmin());
+        allow create: if isVerified() && isValidChatMessage(incoming());
+      }
+    }
+  }
+}
